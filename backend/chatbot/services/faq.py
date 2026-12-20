@@ -10,6 +10,7 @@ programs.py so this async path and the sync bootstrap path cannot drift apart.
 """
 from __future__ import annotations
 
+import time
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -17,11 +18,18 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from programs import faq_program_scope
 
 from .. import appconfig
+from .lexical import CANDIDATE_MULTIPLIER, MIN_CANDIDATES, rerank
 from .logs import measure_duration
 
 OLLAMA_TIMEOUT_SECONDS = 60
 
+# The FAQ pool is small (a few hundred rows) and changes only when the seed is
+# reloaded, so the question texts the reranker measures term rarity against are
+# cached in-process instead of being fetched on every request.
+QUESTION_CACHE_SECONDS = 300
+
 _async_session_factory = None
+_question_cache: dict[str, tuple[float, list[str]]] = {}
 
 
 class FaqEmbeddingError(Exception):
@@ -72,13 +80,47 @@ async def request_embedding_async(client, text, ollama_url, model):
     return [float(value) for value in embedding]
 
 
+async def _scope_questions_async(program_id):
+    """Return every question the programme can see, cached for a few minutes.
+
+    `lexical.rerank` needs the whole pool to know which words are rare, and a
+    question like "When is paradox?" only outranks the wrong FAQ because "when"
+    is rare in that pool. A failed lookup returns None so the search still runs
+    with the shortlist as its corpus.
+
+    Example: _scope_questions_async("es") returns the `es` and `common` question
+    texts and never a `ds` one.
+    """
+    cached = _question_cache.get(program_id)
+    now = time.monotonic()
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    from pg.faq_api.orm import Faq
+
+    statement = select(Faq.question).where(Faq.program_id.in_(faq_program_scope(program_id)))
+    try:
+        async with _get_async_session_factory()() as session:
+            questions = list((await session.execute(statement)).scalars().all())
+    except Exception:  # noqa: BLE001
+        return None
+    _question_cache[program_id] = (now + QUESTION_CACHE_SECONDS, questions)
+    return questions
+
+
 async def search_async(client, q, k, program_id):
     """Return the closest FAQ rows for one programme, using async Ollama and Postgres.
+
+    The database returns the `candidate_limit` rows closest to the question by
+    cosine distance; `rerank` then puts the row that shares the question's
+    wording first, because cosine alone cannot tell "when" from "what" on a
+    short question (issue #204).
 
     Example: search_async(client, "fees", 5, "es") can return `es` and `common` rows,
     never a `ds` one.
     """
     from pg.faq_api.orm import Faq
+
+    candidate_limit = max(k * CANDIDATE_MULTIPLIER, MIN_CANDIDATES)
 
     try:
         query_vector = await request_embedding_async(
@@ -98,14 +140,16 @@ async def search_async(client, q, k, program_id):
             .where(Faq.embedding.is_not(None))
             .where(Faq.program_id.in_(faq_program_scope(program_id)))
             .order_by(distance)
-            .limit(k)
+            .limit(candidate_limit)
         )
         async with _get_async_session_factory()() as session:
             rows = (await session.execute(statement)).all()
     except Exception as exc:  # noqa: BLE001
         raise FaqDatabaseError("Internal error") from exc
 
-    return [
+    corpus = await _scope_questions_async(program_id)
+
+    items = [
         {
             "id": int(row.id),
             "program_id": row.program_id,
@@ -115,6 +159,7 @@ async def search_async(client, q, k, program_id):
         }
         for row, score in rows
     ]
+    return rerank(q, items, k, corpus=corpus)
 
 
 async def search_result_async(client, q, k, program_id):
